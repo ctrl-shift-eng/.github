@@ -20,14 +20,23 @@ const profileCopy = [
 
 const privateFile = /^(?:\.env(?:\..*)?|auth\.json|id_rsa|id_ed[0-9]+|.*\.(?:key|pem|p12))$/i;
 const commitEmail = /^(?:bryan@ctrlshift\.engineering|[\w.+-]+@users\.noreply\.github\.com)$/i;
+const US_STATE_CODES =
+  "AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC";
+const STATE_ZIP_RE = new RegExp(String.raw`\b(?:${US_STATE_CODES}),?[ \t]+\d{5}(?:-\d{4})?(?!\w|\.\d)`);
 const rules = {
   emoji: /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u20e3]/u,
   host: /\b(?:tail[\da-f]{6,}|forge\.|pages\.tail|[\w.-]+\.ts\.net\b|[mai]\d+[a-z]\b)/i,
   secret: /op:\/\/|[1]password|-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{16,}|\b(?:password|token|api[_-]?key|secret)["']?\s*[:=]\s*["']?[\w-]{6,}/i,
   email: /\b(?!bryan@ctrlshift\.engineering\b(?!\.\w))[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/i,
   social: /\b(?:x\.com|twitter\.com|youtube\.com|youtu\.be|bsky\.(?:app|social))\b|@ctrlshift[_-]?eng\b/i,
-  street: /\b\d{1,6}[A-Za-z]?[ \t]+(?:[NSEW]\.?[ \t]+)?(?:(?:[A-Z][A-Za-z0-9'.-]*|\d+(?:st|nd|rd|th))[ \t]+){1,4}(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Way|Pl|Place|Cir|Circle|Pkwy|Parkway|Ter|Terrace|Trl|Trail|Hwy|Highway)\b\.?/,
+  street: /\b\d{1,6}[A-Za-z]?[ \t]+(?i:[NSEW]\.?[ \t]+)?(?:(?:[A-Z][A-Za-z0-9'.-]*|\d+(?i:st|nd|rd|th))[ \t]+){1,4}(?i:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Way|Pl|Place|Cir|Circle|Pkwy|Parkway|Ter|Terrace|Trl|Trail|Hwy|Highway)\b\.?/,
   zip: /\b\d{5}\b/,
+};
+
+const messageRules = {
+  ...rules,
+  email: /\b(?!(?:bryan@ctrlshift\.engineering|noreply@anthropic\.com|[\w.+-]+@users\.noreply\.github\.com)\b(?!\.\w))[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/i,
+  zip: STATE_ZIP_RE,
 };
 
 function hasLfsRule(text) {
@@ -40,6 +49,8 @@ function selfTest() {
   const cases = [
     ["street", ["123", "Main", "Street"].join(" ")],
     ["street", ["9", "W.", "3rd", "Ave."].join(" ")],
+    ["street", ["123", "MAIN", "ST"].join(" ")],
+    ["street", ["9", "w.", "3rd", "ave."].join(" ")],
     ["street", ["12B", "Example", "Road"].join(" ")],
     ["zip", "123" + "45"],
     ["zip", "Columbus, OH " + "123" + "45-6789"],
@@ -52,6 +63,7 @@ function selfTest() {
     ["host", "pages" + ".tail"],
     ["secret", "op:" + "//example"],
     ["secret", "1" + "Password"],
+    ["email", "noreply@" + "anthropic.com"],
     ["email", "private@" + "example.org"],
     ["email", "example@" + "users.noreply.github.com"],
     ["social", "https://x" + ".com/example"],
@@ -83,8 +95,8 @@ function records(output) {
   return output.split("\0").filter(Boolean);
 }
 
-function scan(failures, source, text) {
-  for (const [name, pattern] of Object.entries(rules)) {
+function scan(failures, source, text, patterns = rules) {
+  for (const [name, pattern] of Object.entries(patterns)) {
     if (pattern.test(text)) failures.push(`${source}: ${name}`);
   }
 }
@@ -123,7 +135,8 @@ function scanGit(git, failures) {
     const [hash, author, authorEmail, committer, committerEmail, ...message] = record.split("\n");
     if (!commitEmail.test(authorEmail)) failures.push(`${hash}: author email`);
     if (!commitEmail.test(committerEmail)) failures.push(`${hash}: committer email`);
-    scan(failures, hash, [author, committer, ...message].join("\n"));
+    scan(failures, hash, [author, committer].join("\n"));
+    scan(failures, hash, message.join("\n"), messageRules);
     inspect(hash, git("ls-tree", "-rz", hash));
   }
   return commits.length;
@@ -147,7 +160,9 @@ function gitSelfTest() {
       scanGit(git, failures);
       return failures;
     }
-    git("commit", "--allow-empty", "-qm", "Clean example");
+    git("commit", "--allow-empty", "-qm", "Use " + "441" + "00 Hz for #" + "123" + "45",
+      "-m", "Co-Authored-By: Example <noreply@" + "anthropic.com>\n" +
+        "Co-Authored-By: Example <123+example@" + "users.noreply.github.com>");
     assert.deepEqual(findings(), []);
 
     const fixtures = [
@@ -166,13 +181,16 @@ function gitSelfTest() {
     const first = git("rev-parse", "HEAD").trim();
     git("rm", "-qf", "--", ...fixtures.map(([file]) => file));
     fixtureEnv.GIT_COMMITTER_EMAIL = "private@" + "gmail.com";
-    git("commit", "-qm", "Remove example", "-m", "ssh m" + "2x");
+    git("commit", "-qm", "Remove example", "-m", "ssh m" + "2x",
+      "-m", "OH " + "123" + "45.\nCo-Authored-By: Example <private@" + "example.org>");
     const last = git("rev-parse", "HEAD").trim();
     const history = findings();
     for (const [file, , rule] of fixtures) assert.ok(history.includes(`${first} ${file}: ${rule}`));
     assert.ok(history.includes(`${first}: author email`));
     assert.ok(history.includes(`${last}: committer email`));
     assert.ok(history.includes(`${last}: host`));
+    assert.ok(history.includes(`${last}: zip`));
+    assert.ok(history.includes(`${last}: email`));
     console.log("PASS staged blobs, deleted history and commit email self-test");
   } finally {
     rmSync(dir, { recursive: true, force: true });
