@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { lstatSync, readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-process.chdir(fileURLToPath(new URL("../", import.meta.url)));
+const root = fileURLToPath(new URL("../", import.meta.url));
 
 const required = ["AGENTS.md", "README.md", "profile/README.md"];
 const profileCopy = [
@@ -18,13 +19,14 @@ const profileCopy = [
 ];
 
 const privateFile = /^(?:\.env(?:\..*)?|auth\.json|id_rsa|id_ed[0-9]+|.*\.(?:key|pem|p12))$/i;
+const commitEmail = /^(?:bryan@ctrlshift\.engineering|[\w.+-]+@users\.noreply\.github\.com)$/i;
 const rules = {
   emoji: /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u20e3]/u,
   host: /\b(?:tail[\da-f]{6,}|forge\.|pages\.tail|[\w.-]+\.ts\.net\b|[mai]\d+[a-z]\b)/i,
   secret: /op:\/\/|[1]password|-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{16,}|\b(?:password|token|api[_-]?key|secret)["']?\s*[:=]\s*["']?[\w-]{6,}/i,
   email: /\b(?!bryan@ctrlshift\.engineering\b(?!\.\w))[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/i,
   social: /\b(?:x\.com|twitter\.com|youtube\.com|youtu\.be|bsky\.(?:app|social))\b|@ctrlshift[_-]?eng\b/i,
-  street: /\b\d{1,6}[a-z]?\s+(?:[\w'.-]+\s+){1,5}(?:st|street|ave|avenue|rd|road|dr|drive|ln|lane|blvd|boulevard|ct|court|way|pl|place|cir|circle|pkwy|parkway|ter|terrace|trl|trail|hwy|highway)\b/i,
+  street: /\b\d{1,6}[A-Za-z]?[ \t]+(?:[NSEW]\.?[ \t]+)?(?:(?:[A-Z][A-Za-z0-9'.-]*|\d+(?:st|nd|rd|th))[ \t]+){1,4}(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Way|Pl|Place|Cir|Circle|Pkwy|Parkway|Ter|Terrace|Trl|Trail|Hwy|Highway)\b\.?/,
   zip: /\b\d{5}\b/,
 };
 
@@ -37,7 +39,8 @@ function hasLfsRule(text) {
 function selfTest() {
   const cases = [
     ["street", ["123", "Main", "Street"].join(" ")],
-    ["street", ["9", "w.", "3rd", "ave."].join(" ")],
+    ["street", ["9", "W.", "3rd", "Ave."].join(" ")],
+    ["street", ["12B", "Example", "Road"].join(" ")],
     ["zip", "123" + "45"],
     ["zip", "Columbus, OH " + "123" + "45-6789"],
     ["emoji", "\u{1F680}"],
@@ -50,12 +53,16 @@ function selfTest() {
     ["secret", "op:" + "//example"],
     ["secret", "1" + "Password"],
     ["email", "private@" + "example.org"],
+    ["email", "example@" + "users.noreply.github.com"],
     ["social", "https://x" + ".com/example"],
     ["social", "@" + "ctrlshifteng"],
     ["social", "youtube" + ".com/example"],
     ["social", "bsky" + ".app"],
   ];
   for (const [name, sample] of cases) assert.match(sample, rules[name], name);
+  for (const prose of ["1 more way", "2 links in place", "3 lines drive the layout", "1\nway", "1 Main\nStreet"]) {
+    assert.doesNotMatch(prose, rules.street);
+  }
   for (const rule of Object.values(rules)) {
     assert.doesNotMatch("Build Curious Things. Columbus, OH. bryan@ctrlshift.engineering", rule);
   }
@@ -64,31 +71,129 @@ function selfTest() {
   console.log("PASS matcher self-test");
 }
 
-function git(...args) {
-  return execFileSync("git", args, { encoding: "utf8" }).split("\0").filter(Boolean);
+function gitAt(cwd, env = process.env) {
+  return function git(...args) {
+    return execFileSync("git", ["--no-replace-objects", ...args], {
+      cwd, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+    });
+  };
 }
 
-function check() {
-  const failures = [];
-  function scan(source, text) {
-    for (const [name, pattern] of Object.entries(rules)) {
-      if (pattern.test(text)) failures.push(`${source}: ${name}`);
+function records(output) {
+  return output.split("\0").filter(Boolean);
+}
+
+function scan(failures, source, text) {
+  for (const [name, pattern] of Object.entries(rules)) {
+    if (pattern.test(text)) failures.push(`${source}: ${name}`);
+  }
+}
+
+function scanFile(failures, source, file, text) {
+  scan(failures, source, file);
+  scan(failures, source, text);
+  if (basename(file) === ".gitattributes" && hasLfsRule(text)) failures.push(`${source}: Git LFS rule`);
+  if (text.startsWith("version https://git-lfs.github.com/spec/")) failures.push(`${source}: Git LFS pointer`);
+}
+
+function scanGit(git, failures) {
+  const seen = new Set();
+  function inspect(source, entries) {
+    for (const entry of records(entries)) {
+      const tab = entry.indexOf("\t");
+      const file = entry.slice(tab + 1);
+      // Index records contain mode, object, stage. Tree records contain mode, type, object.
+      const [mode, middle, last] = entry.slice(0, tab).split(" ");
+      const oid = source === "index" ? middle : last;
+      const key = `${mode} ${oid}\t${file}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const label = `${source} ${file}`;
+      if (!["100644", "100755"].includes(mode) || privateFile.test(basename(file))) {
+        failures.push(`${label}: non-regular or private file`);
+        continue;
+      }
+      scanFile(failures, label, file, git("cat-file", "blob", oid));
     }
   }
 
-  const files = new Set(git("ls-files", "--cached", "--others", "-z"));
+  inspect("index", git("ls-files", "--stage", "-z"));
+  const commits = records(git("log", "--all", "-z", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B"));
+  for (const record of commits) {
+    const [hash, author, authorEmail, committer, committerEmail, ...message] = record.split("\n");
+    if (!commitEmail.test(authorEmail)) failures.push(`${hash}: author email`);
+    if (!commitEmail.test(committerEmail)) failures.push(`${hash}: committer email`);
+    scan(failures, hash, [author, committer, ...message].join("\n"));
+    inspect(hash, git("ls-tree", "-rz", hash));
+  }
+  return commits.length;
+}
+
+function gitSelfTest() {
+  const dir = mkdtempSync(join(tmpdir(), "profile-check-"));
+  try {
+    // Isolate the fixture from the caller's index, identities and hooks.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+    const fixtureEnv = {
+      ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Example", GIT_COMMITTER_NAME: "Example",
+      GIT_AUTHOR_EMAIL: "bryan@ctrlshift.engineering",
+      GIT_COMMITTER_EMAIL: "123+example@" + "users.noreply.github.com",
+    };
+    const git = gitAt(dir, fixtureEnv);
+    git("init", "-q");
+    function findings() {
+      const failures = [];
+      scanGit(git, failures);
+      return failures;
+    }
+    git("commit", "--allow-empty", "-qm", "Clean example");
+    assert.deepEqual(findings(), []);
+
+    const fixtures = [
+      ["sample.md", "private@" + "example.org", "email"],
+      [".gitattributes", "*.png filter=lfs", "Git LFS rule"],
+      ["pointer", "version https://git-lfs.github.com/spec/v1\n", "Git LFS pointer"],
+      ["m" + "2x.txt", "Clean text", "host"],
+    ];
+    for (const [file, text] of fixtures) writeFileSync(join(dir, file), text);
+    git("add", ".");
+    for (const [file] of fixtures) writeFileSync(join(dir, file), "Clean text");
+    const staged = findings();
+    for (const [file, , rule] of fixtures) assert.ok(staged.includes(`index ${file}: ${rule}`));
+
+    git("commit", "-qm", "First version", "--author=Example <private@" + "example.org>");
+    const first = git("rev-parse", "HEAD").trim();
+    git("rm", "-qf", "--", ...fixtures.map(([file]) => file));
+    fixtureEnv.GIT_COMMITTER_EMAIL = "private@" + "gmail.com";
+    git("commit", "-qm", "Remove example", "-m", "ssh m" + "2x");
+    const last = git("rev-parse", "HEAD").trim();
+    const history = findings();
+    for (const [file, , rule] of fixtures) assert.ok(history.includes(`${first} ${file}: ${rule}`));
+    assert.ok(history.includes(`${first}: author email`));
+    assert.ok(history.includes(`${last}: committer email`));
+    assert.ok(history.includes(`${last}: host`));
+    console.log("PASS staged blobs, deleted history and commit email self-test");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function check() {
+  const git = gitAt(root);
+  const failures = [];
+  const files = new Set(records(git("ls-files", "--cached", "--others", "-z")));
   for (const file of new Set([...files, ...required])) {
-    const stat = lstatSync(file, { throwIfNoEntry: false });
+    const path = join(root, file);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat && !required.includes(file)) continue;
     if (!stat?.isFile() || privateFile.test(basename(file))) {
       failures.push(`${file}: missing, non-regular or private file`);
       continue;
     }
-    const text = readFileSync(file, "utf8");
+    const text = readFileSync(path, "utf8");
     if (required.includes(file) && !text.trim()) failures.push(`${file}: empty`);
-    scan(file, file);
-    scan(file, text);
-    if (basename(file) === ".gitattributes" && hasLfsRule(text)) failures.push(`${file}: Git LFS`);
+    scanFile(failures, file, file, text);
     if (file === "profile/README.md") {
       for (const value of profileCopy) {
         if (!text.includes(value)) failures.push(`${file}: missing ${value}`);
@@ -96,17 +201,15 @@ function check() {
     }
   }
 
-  // Small public history. Include local branches and detached HEAD, even without a remote.
-  const messages = git("log", "--all", "--format=%B", "-z");
-  for (const message of messages) scan("commit message", message);
-
+  const commits = scanGit(git, failures);
   if (failures.length) {
     for (const failure of failures) console.error("FAIL", failure);
     process.exitCode = 1;
   } else {
-    console.log(`PASS profile, privacy and Git LFS checks (${files.size} files, ${messages.length} commit messages)`);
+    console.log(`PASS profile, privacy and Git LFS checks (${files.size} files, index, ${commits} commit${commits === 1 ? "" : "s"})`);
   }
 }
 
 selfTest();
-if (!process.argv.includes("--self-test")) check();
+if (process.argv.includes("--self-test")) gitSelfTest();
+else check();
