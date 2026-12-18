@@ -1,11 +1,16 @@
 Mode: cse
 Workflow: trunk
+Visibility: public
 
 # Organization profile
 
 This is `ctrl-shift-eng/.github`. GitHub displays `profile/README.md` on the
 public Ctrl Shift Engineering organization page.
 
+- This public repository takes intentional releases only. Never start
+  feature work here without explicit maintainer approval, recorded as
+  `Target repo approved by Bryan: ctrl-shift-eng/.github (Forgejo + GitHub, public, <date>)`.
+  Without that record, stop before the first change.
 - Push identical commits on `main` to the Forgejo primary (`origin`) and the
   public GitHub mirror (`github`). Never force-push.
 - Keep every file in plain Git. Do not use Git LFS.
